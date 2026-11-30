@@ -1,0 +1,637 @@
+diff --git a/gcc/callback-info.cc b/gcc/callback-info.cc
+index f72339bf83e..432c7c1c1cc 100644
+--- a/gcc/callback-info.cc
++++ b/gcc/callback-info.cc
+@@ -87,6 +87,7 @@ callback_info::stream_out (lto_simple_output_block *ob) const
+   stream_vector_out (ob, inverted_mapping);
+   bitpack_d bp = bitpack_create (ob->main_stream);
+   bp_pack_value (&bp, redirected, 1);
++  bp_pack_value (&bp, has_carrying_edge, 1);
+   streamer_write_bitpack (&bp);
+ }
+ 
+@@ -99,6 +100,7 @@ callback_info::stream_in (lto_input_block *ib)
+   stream_vector_in (ib, inverted_mapping);
+   bitpack_d bp = streamer_read_bitpack (ib);
+   redirected = bp_unpack_value (&bp, 1);
++  has_carrying_edge = bp_unpack_value (&bp, 1);
+ }
+ 
+ /* Returns the id of the associated callback attribute.  See the comment of the
+@@ -116,6 +118,7 @@ callback_info::init (cgraph_edge *e, unsigned fn_idx, tree attr)
+   arg_mapping = callback_get_arg_mapping_from_attr (attr);
+   invert_arg_mapping (e, this);
+   redirected = false;
++  has_carrying_edge = true;
+ }
+ 
+ /* Initialize the summary for a callback call CBE of internal function IFN.  */
+@@ -139,6 +142,7 @@ callback_info::create_internal_summary (cgraph_edge *cbe, internal_fn ifn)
+       gcc_unreachable ();
+     }
+   ci->redirected = false;
++  ci->has_carrying_edge = false;
+   return ci;
+ }
+ 
+@@ -170,6 +174,7 @@ callback_info_sum_t::duplicate (cgraph_edge *, cgraph_edge *,
+   dst_s->arg_mapping = src_s->arg_mapping.copy ();
+   dst_s->inverted_mapping = src_s->inverted_mapping.copy ();
+   dst_s->redirected = src_s->redirected;
++  dst_s->has_carrying_edge = src_s->has_carrying_edge;
+ }
+ 
+ /* Return the argument at IDX if CI is null, otherwise use the mapping in CI and
+diff --git a/gcc/callback-info.h b/gcc/callback-info.h
+index 2a75647ab43..bdf869c979c 100644
+--- a/gcc/callback-info.h
++++ b/gcc/callback-info.h
+@@ -49,6 +49,9 @@ public:
+   /* TRUE iff the associated callback edge was redirected.  */
+   bool redirected;
+ 
++  /* TRUE iff the callback edge has a callback-carrying edge.  */
++  bool has_carrying_edge;
++
+   /* Stream in callback_info.  */
+   void stream_in (lto_input_block *ib);
+ 
+diff --git a/gcc/cgraph.cc b/gcc/cgraph.cc
+index 748fe579a22..b80f4bd8b8f 100644
+--- a/gcc/cgraph.cc
++++ b/gcc/cgraph.cc
+@@ -1032,6 +1032,19 @@ cgraph_edge::set_call_stmt (cgraph_edge *e, gcall *new_stmt,
+       return carrying;
+     }
+ 
++  /* The callback's ref needs to have its statement fixed up as well.  Do it
++     when setting the callback edge (common path for regular and internal
++     ones).  */
++  if (e->callback)
++    {
++      ipa_ref *ref = e->caller->find_reference (e->callee, e->call_stmt,
++						e->lto_stmt_uid, IPA_REF_ADDR);
++      /* Statements are cleared from refs during clone materialization, so we
++	 might not be able to find the ref.  */
++      if (ref)
++	ref->stmt = new_stmt;
++    }
++
+   /* Only direct speculative edges go to call_site_hash.  */
+   if (e->caller->call_site_hash
+       && (!e->speculative || !e->indirect_unknown_callee)
+@@ -1441,8 +1454,12 @@ cgraph_edge::get_callback_carrying_edge ()
+ bool
+ cgraph_edge::callback_with_carrying_edge_p () const
+ {
+-  /* Callback edges are always direct, i.e. callee != NULL.  */
+-  return callback && !callee->assume_function;
++  if (!callback)
++    return false;
++
++  callback_info *ci = callback_info_sum->get (this);
++  gcc_checking_assert (ci);
++  return ci->has_carrying_edge;
+ }
+ 
+ /* Returns the first callback edge in the list of callees of the caller node.
+@@ -1746,15 +1763,20 @@ cgraph_edge::redirect_callee (cgraph_node *n)
+       /* When redirecting a callback callee, redirect its ref as well.  */
+       ipa_ref *old_ref = caller->find_reference (old_callee, call_stmt,
+ 						 lto_stmt_uid, IPA_REF_ADDR);
+-      gcc_checking_assert (old_ref);
+-      old_ref->remove_reference ();
+-      ipa_ref *new_ref = caller->create_reference (n, IPA_REF_ADDR, call_stmt);
+-      new_ref->lto_stmt_uid = lto_stmt_uid;
+-      /* If the last reference to OLD_CALLEE has been redirected, unset
+-	 address_taken.  old_ref is only used as a placeholder when looking for
+-	 a different reference.  */
+-      if (!old_callee->iterate_referring (0, old_ref))
+-	old_callee->address_taken = 0;
++      /* Permit that the ref doesn't exist, we might be in the middle of
++	 cloning.  Check it in verify_node instead.  */
++      if (old_ref)
++	{
++	  old_ref->remove_reference ();
++	  ipa_ref *new_ref
++	    = caller->create_reference (n, IPA_REF_ADDR, call_stmt);
++	  new_ref->lto_stmt_uid = lto_stmt_uid;
++	  /* If the last reference to OLD_CALLEE has been redirected, unset
++	     address_taken.  old_ref is only used as a placeholder when looking
++	     for a different reference.  */
++	  if (!old_callee->iterate_referring (0, old_ref))
++	    old_callee->address_taken = 0;
++	}
+       n->mark_address_taken ();
+       callback_info *ci = callback_info_sum->get (this);
+       ci->redirected = true;
+@@ -1905,14 +1927,31 @@ cgraph_edge::redirect_call_stmt_to_callee (cgraph_edge *e,
+     }
+   /* Callback calls to .ASSUME bodies might need to have their statement
+      rebuilt.  */
+-  else if (e->callback && e->callee->assume_function)
++  else if (e->callback && !e->callback_with_carrying_edge_p ())
+     {
++      gcc_checking_assert (gimple_call_internal_p (e->call_stmt, IFN_ASSUME));
+       ipa_param_adjustments *padjs
+ 	= callee_info ? callee_info->param_adjustments : NULL;
++      function *fn = DECL_STRUCT_FUNCTION (e->caller->decl);
++
++      if (fndecl_built_in_p (e->callee->decl, BUILT_IN_UNREACHABLE,
++			     BUILT_IN_UNREACHABLE_TRAP))
++	{
++	  push_cfun (fn);
++
++	  new_stmt = gimple_build_call (e->callee->decl, 0);
++	  gimple_move_vops (new_stmt, e->call_stmt);
++	  gimple_stmt_iterator gsi = gsi_for_stmt (e->call_stmt);
++	  gsi_replace (&gsi, new_stmt, false);
++
++	  pop_cfun ();
++	  e->caller->set_call_stmt_including_clones (e->call_stmt, new_stmt,
++						     false);
++	}
+ 
+       /* If there are no param adjustments, replace the address in the call
+ 	 statement.  */
+-      if (!padjs)
++      else if (!padjs)
+ 	callback_redirect_edge (e);
+       else
+ 	{
+@@ -1921,6 +1960,8 @@ cgraph_edge::redirect_call_stmt_to_callee (cgraph_edge *e,
+ 	  e->caller->set_call_stmt_including_clones (e->call_stmt, new_stmt,
+ 						     false);
+ 	}
++
++      update_stmt_fn (fn, e->call_stmt);
+       return e->call_stmt;
+     }
+   gcc_checking_assert (!e->callback);
+@@ -4233,25 +4274,51 @@ cgraph_node::verify_node (void)
+       if (e->callback)
+ 	{
+ 	  cgraph_edge *carrying = e->get_callback_carrying_edge ();
+-	  if (!carrying && !e->callee->assume_function)
++	  if (!callback_info_sum->get (e))
+ 	    {
+-	      error ("callback edge %s->%s has no callback-carrying edge",
++	      error ("callback edge %s -> %s is missing its "
++		     "callback_info summary",
+ 		     identifier_to_locale (e->caller->dump_name ()),
+ 		     identifier_to_locale (e->callee->dump_name ()));
+ 	      error_found = true;
+ 	    }
+-	  else if (carrying && e->callee->assume_function)
++	  else if (!carrying && e->callback_with_carrying_edge_p ())
+ 	    {
+-	      error ("internal callback edge %s->%s should not have a "
++	      if (!fndecl_built_in_p (e->callee->decl, BUILT_IN_UNREACHABLE,
++				      BUILT_IN_UNREACHABLE_TRAP))
++		{
++		  error ("callback edge %s -> %s has no callback-carrying edge",
++			 identifier_to_locale (e->caller->dump_name ()),
++			 identifier_to_locale (e->callee->dump_name ()));
++		  error_found = true;
++		}
++	    }
++	  else if (carrying && !e->callback_with_carrying_edge_p ())
++	    {
++	      error ("internal callback edge %s -> %s should not have a "
+ 		     "callback-carrying edge",
+ 		     identifier_to_locale (e->caller->dump_name ()),
+ 		     identifier_to_locale (e->callee->dump_name ()));
+ 	      error_found = true;
+ 	    }
++
++	  ipa_ref *ref = find_reference (e->callee, e->call_stmt,
++					 e->lto_stmt_uid, IPA_REF_ADDR);
++
++	  /* References are not maintained during inlining, so we can only
++	     verify up until that point.  */
++	  if (!flag_ltrans && symtab->state < IPA_SSA_AFTER_INLINING && !ref)
++	    {
++	      error ("callback edge %s -> %s is missing its ref",
++		     identifier_to_locale (e->caller->dump_name ()),
++		     identifier_to_locale (e->callee->dump_name ()));
++	      error_found = true;
++	    }
+ 	}
+       if (e->has_callback
+ 	  && !callback_is_special_cased (e->callee->decl, e->call_stmt)
+-	  && !fndecl_built_in_p (e->callee->decl, BUILT_IN_UNREACHABLE))
++	  && !fndecl_built_in_p (e->callee->decl, BUILT_IN_UNREACHABLE,
++				 BUILT_IN_UNREACHABLE_TRAP))
+ 	{
+ 	  int ncallbacks = 0;
+ 	  int nfound_edges = 0;
+@@ -4278,10 +4345,12 @@ cgraph_node::verify_node (void)
+ 	    }
+ 	}
+       if (e->has_callback
+-	  && fndecl_built_in_p (e->callee->decl, BUILT_IN_UNREACHABLE))
++	  && fndecl_built_in_p (e->callee->decl, BUILT_IN_UNREACHABLE,
++				BUILT_IN_UNREACHABLE_TRAP))
+ 	for (cgraph_edge *cbe = e->first_callback_edge (); cbe;
+ 	     cbe = cbe->next_callback_edge ())
+-	  if (!fndecl_built_in_p (cbe->callee->decl, BUILT_IN_UNREACHABLE))
++	  if (!fndecl_built_in_p (cbe->callee->decl, BUILT_IN_UNREACHABLE,
++				  BUILT_IN_UNREACHABLE_TRAP))
+ 	    error ("callback-carrying edge is pointing towards "
+ 		   "__builtin_unreachable, but its callback edge %s -> %s "
+ 		   "is not",
+diff --git a/gcc/cgraphbuild.cc b/gcc/cgraphbuild.cc
+index 3faf8395db5..1e54fb5c0f9 100644
+--- a/gcc/cgraphbuild.cc
++++ b/gcc/cgraphbuild.cc
+@@ -205,6 +205,43 @@ compute_call_stmt_bb_frequency (tree decl, basic_block bb)
+       (ENTRY_BLOCK_PTR_FOR_FN (DECL_STRUCT_FUNCTION (decl))->count);
+ }
+ 
++/* Helper for mark_address.  Check if E is a callback or callback-carrying edge
++   and if so, return the correct node for the ref.  CANDIDATE is the node that
++   would be used otherwise.  */
++
++static cgraph_node *
++check_for_callback_ref (cgraph_edge *e, cgraph_node *candidate)
++{
++  if (!e)
++    return candidate;
++
++  cgraph_node *retval = candidate;
++  if (e->has_callback)
++    /* If CANDIDATE was cloned and the caller is a callback-dispatching
++       function, the gimple call might not be updated yet.  Check whether
++       that's the case and if so, replace NODE with the correct callee.  */
++    for (cgraph_edge *cbe = e->first_callback_edge (); cbe;
++	 cbe = cbe->next_callback_edge ())
++      {
++	if (cbe->callee->is_clone_of (candidate))
++	  {
++	    retval = cbe->callee;
++	    break;
++	  }
++      }
++  else if (e->callback && e->callee->is_clone_of (candidate))
++    {
++      /* If a callback-carrying edge is not present, get_edge will return a
++	 callback edge.  This should only happen for .ASSUME calls.  We are
++	 solving the same problem as in the carrying edge case, but we already
++	 have the correct edge.  */
++      gcc_checking_assert (gimple_call_internal_p (e->call_stmt, IFN_ASSUME));
++      retval = e->callee;
++    }
++
++  return retval;
++}
++
+ /* Mark address taken in STMT.  */
+ 
+ static bool
+@@ -215,23 +252,10 @@ mark_address (gimple *stmt, tree addr, tree, void *data)
+     {
+       cgraph_node *caller = (cgraph_node *) data;
+       cgraph_node *node = cgraph_node::get_create (addr);
+-      /* If NODE was cloned and the caller is a callback-dispatching function,
+-	 the gimple call might not be updated yet.  Check whether that's the
+-	 case and if so, replace NODE with the correct callee.  */
+       cgraph_edge *e = caller->get_edge (stmt);
+-      if (e && e->has_callback)
+-	{
+-	  for (cgraph_edge *cbe = e->first_callback_edge ();
+-	       cbe;
+-	       cbe = cbe->next_callback_edge ())
+-	    {
+-	      if (cbe->callee->is_clone_of (node))
+-		{
+-		  node = cbe->callee;
+-		  break;
+-		}
+-	    }
+-	}
++      /* NODE might not be the correct target for the ref for callback
++	 edges.  */
++      node = check_for_callback_ref (e, node);
+       node->mark_address_taken ();
+       caller->create_reference (node, IPA_REF_ADDR, stmt);
+     }
+diff --git a/gcc/testsuite/g++.dg/ipa/pr128227-1.C b/gcc/testsuite/g++.dg/ipa/pr128227-1.C
+new file mode 100644
+index 00000000000..f3150c006d6
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/ipa/pr128227-1.C
+@@ -0,0 +1,4 @@
++/* { dg-do compile } */
++/* { dg-options "-O2 -funreachable-traps" } */
++
++#include "pr128227.C"
+diff --git a/gcc/testsuite/g++.dg/ipa/pr128227.C b/gcc/testsuite/g++.dg/ipa/pr128227.C
+new file mode 100644
+index 00000000000..8cdd3302e99
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/ipa/pr128227.C
+@@ -0,0 +1,54 @@
++/* { dg-do compile } */
++/* { dg-options "-O2" } */
++
++void sink (long);
++
++struct S
++{
++  long size;
++};
++
++struct S needle, global;
++long offset;
++
++struct Base
++{
++  template <typename T> void find (const T &) const;
++  void contains () { find (needle); }
++};
++
++struct Derived : Base
++{
++};
++
++struct Derived object;
++
++namespace ns {
++template <typename T>
++long
++find (T, long from)
++{
++  if (from)
++    __attribute__((assume (global.size)));
++  sink (from + offset);
++  return from;
++}
++}
++
++template <typename T>
++void
++Base::find (const T &value) const
++{
++  ns::find (value, 0);
++}
++
++void
++test ()
++{
++  object.contains ();
++}
++
++int main() {
++  test();
++  return 0;
++}
+diff --git a/gcc/testsuite/g++.dg/ipa/pr128522-1.C b/gcc/testsuite/g++.dg/ipa/pr128522-1.C
+new file mode 100644
+index 00000000000..514dbebfec2
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/ipa/pr128522-1.C
+@@ -0,0 +1,4 @@
++/* { dg-do compile } */
++/* { dg-options "-O2 -fno-early-inlining" } */
++
++#include "pr128227.C"
+diff --git a/gcc/testsuite/g++.dg/ipa/pr128522-2.C b/gcc/testsuite/g++.dg/ipa/pr128522-2.C
+new file mode 100644
+index 00000000000..70d718901d9
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/ipa/pr128522-2.C
+@@ -0,0 +1,65 @@
++/* { dg-do compile } */
++/* { dg-options "-O3 -fopenmp" } */
++/* { dg-require-effective-target c++11 } */
++
++template <typename Index, typename Function, typename... FunctionArgs>
++void
++parallelFor (Index begin, Index end, Function f, FunctionArgs... args)
++{
++#pragma omp parallel for
++  for (Index i = begin; i < end; i++)
++    f (i, args...);
++}
++template <typename Value> class Array
++{
++public:
++  using IndexType = int;
++  explicit Array (IndexType size);
++  void resize (IndexType size);
++  void setSize (IndexType size);
++  virtual ~Array ();
++
++protected:
++  void releaseData ();
++  Value *data = nullptr;
++  IndexType size = 0;
++};
++template <typename Value> Array<Value>::Array (IndexType size)
++{
++  this->setSize (size);
++}
++template <typename Value>
++void
++Array<Value>::releaseData ()
++{
++  if (this->data)
++    {
++      auto kernel = [this] (int i) {};
++      parallelFor (0, this->size, kernel);
++    }
++  this->size = 0;
++}
++template <typename Value>
++void
++Array<Value>::resize (IndexType size)
++{
++  Array aux (size);
++}
++template <typename Value>
++void
++Array<Value>::setSize (IndexType size)
++{
++  if (this->size == size)
++    return;
++  this->releaseData ();
++  this->resize (size);
++}
++
++template <typename ContainerType>
++void
++body ()
++{
++  Array<ContainerType> u (10);
++}
++template void body<int> ();
++template void body<double> ();
+diff --git a/gcc/testsuite/g++.dg/ipa/pr128522.C b/gcc/testsuite/g++.dg/ipa/pr128522.C
+new file mode 100644
+index 00000000000..3ba65204379
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/ipa/pr128522.C
+@@ -0,0 +1,77 @@
++/* { dg-do compile } */
++/* { dg-options "-O2" } */
++/* { dg-require-effective-target c++14 } */
++
++template <typename T>
++auto
++get_data (T c)
++{
++  return c.data ();
++}
++
++enum grow_pos
++{
++};
++
++template <typename T>
++bool
++points_into_range (const int **, T c)
++{
++  bool res (get_data (c));
++  return res;
++}
++
++struct array_ptr;
++
++template <class> struct pod_ops
++{
++  array_ptr *self ();
++
++  template <typename A> void emplace (A)
++  {
++    grow_pos pos;
++    self ()->detach_and_grow (pos, 1, nullptr, nullptr);
++  }
++};
++
++struct array_ops : pod_ops<int>
++{
++  array_ops *operator->();
++};
++
++int storage;
++bool need_detach;
++long size;
++void capacity ();
++
++struct array_ptr
++{
++  array_ops operator->();
++
++  int *data ()
++  {
++    int p;
++    __attribute__ ((assume (p)));
++    return &storage;
++  }
++
++  void detach_and_grow (grow_pos, long, const int **data, array_ptr *)
++  {
++    if (need_detach)
++      {
++	capacity ();
++	free_space ();
++	if (size)
++	  data && points_into_range (data, *this);
++      }
++  }
++
++  void free_space ();
++} d;
++
++void
++foo ()
++{
++  d->emplace (d);
++  d->emplace (d);
++}
+diff --git a/gcc/tree-inline.cc b/gcc/tree-inline.cc
+index 6a3ba7b8483..7268de6c8ae 100644
+--- a/gcc/tree-inline.cc
++++ b/gcc/tree-inline.cc
+@@ -2361,11 +2361,44 @@ copy_bb (copy_body_data *id, basic_block bb,
+ 			  edge
+ 			    = edge->clone (id->dst_node, call_stmt,
+ 					   gimple_uid (stmt), num, den, true);
++			  edge->count = copy_basic_block->count;
+ 			  cgraph_edge *e;
++			  ipa_ref *ref;
+ 			  for (e = old_edge->first_callback_edge (); e;
+ 			       e = e->next_callback_edge ())
+-			    edge = e->clone (id->dst_node, call_stmt,
+-					     gimple_uid (stmt), num, den, true);
++			    {
++			      ref = e->caller->find_reference (e->callee,
++							       e->call_stmt,
++							       e->lto_stmt_uid,
++							       IPA_REF_ADDR);
++
++			      /* Permit NULL, because inline_transform clears
++				 stmts in refs.  */
++			      if (ref)
++				id->dst_node->clone_reference (ref, call_stmt);
++			      edge
++				= e->clone (id->dst_node, call_stmt,
++					    gimple_uid (stmt), num, den, true);
++			      edge->count = copy_basic_block->count;
++			    }
++			}
++		      else if (edge->callback
++			       && !edge->callback_with_carrying_edge_p ())
++			{
++			  ipa_ref *ref
++			    = edge->caller->find_reference (edge->callee,
++							    edge->call_stmt,
++							    edge->lto_stmt_uid,
++							    IPA_REF_ADDR);
++			  /* Permit NULL, because inline_transform clears stmts
++			     in refs.  */
++			  if (ref)
++			    id->dst_node->clone_reference (ref, call_stmt);
++
++			  edge
++			    = edge->clone (id->dst_node, call_stmt,
++					   gimple_uid (stmt), num, den, true);
++			  edge->count = copy_basic_block->count;
+ 			}
+ 		      else
+ 			{
+diff --git a/libgomp/testsuite/libgomp.c/pr128522.c b/libgomp/testsuite/libgomp.c/pr128522.c
+new file mode 100644
+index 00000000000..a8a2ab8d927
+--- /dev/null
++++ b/libgomp/testsuite/libgomp.c/pr128522.c
+@@ -0,0 +1,29 @@
++/* { dg-do run } */
++/* { dg-require-effective-target lto } */
++/* { dg-additional-options "-O3 -flto -fipa-pta -fchecking" } */
++
++/* IPA-CP specializes foo._omp_fn for the constant N, keeping the
++   callback edge foo -> foo._omp_fn alive into LTRANS.  IPA-PTA then
++   materializes bodies in LTRANS and applies inline_transform, which drops all
++   references of the node. Because symtab->state is IPA_SSA, this leads to an
++   ICE in the callback reference verifier.  */
++
++int a[100];
++
++__attribute__ ((noinline)) void
++foo (int n)
++{
++#pragma omp parallel for
++  for (int i = 0; i < 100; i++)
++    a[i] = i * n;
++}
++
++int
++main ()
++{
++  foo (3);
++  for (int i = 0; i < 100; i++)
++    if (a[i] != i * 3)
++      __builtin_abort ();
++  return 0;
++}
