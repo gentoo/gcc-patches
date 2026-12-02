@@ -225,7 +225,7 @@ index 748fe579a22..b80f4bd8b8f 100644
  	{
  	  int ncallbacks = 0;
  	  int nfound_edges = 0;
-@@ -4278,10 +4345,12 @@ cgraph_node::verify_node (void)
+@@ -4279,10 +4346,12 @@ cgraph_node::verify_node (void)
  	    }
  	}
        if (e->has_callback
@@ -237,9 +237,9 @@ index 748fe579a22..b80f4bd8b8f 100644
 -	  if (!fndecl_built_in_p (cbe->callee->decl, BUILT_IN_UNREACHABLE))
 +	  if (!fndecl_built_in_p (cbe->callee->decl, BUILT_IN_UNREACHABLE,
 +				  BUILT_IN_UNREACHABLE_TRAP))
- 	    error ("callback-carrying edge is pointing towards "
- 		   "__builtin_unreachable, but its callback edge %s -> %s "
- 		   "is not",
+ 	    {
+ 	      error ("callback-carrying edge is pointing towards "
+ 		     "__builtin_unreachable, but its callback edge %s -> %s "
 diff --git a/gcc/cgraphbuild.cc b/gcc/cgraphbuild.cc
 index 3faf8395db5..1e54fb5c0f9 100644
 --- a/gcc/cgraphbuild.cc
