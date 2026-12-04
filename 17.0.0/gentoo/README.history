@@ -2,6 +2,7 @@
 
 	- 88_all_PR126744-AArch64-Fix-ODR-warning-for-NEON-intrinsics-PR126744.patch
 	- 90_all_PR128226_Revert-IPA-support-for-outlined-.ASSUME-bodies.patch
+	- 92_all_PR128825-ipa-get-callee-param-type.patch
 	+ 93_all_PR128227_IPA-callback-edges.patch
 
 24	29 November 2026
