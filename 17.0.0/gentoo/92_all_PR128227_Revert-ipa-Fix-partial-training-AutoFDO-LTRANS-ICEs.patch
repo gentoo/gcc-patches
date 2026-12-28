@@ -1,0 +1,144 @@
+From eaab4cfab7e24fa38ca8fc8088c55e5c50395775 Mon Sep 17 00:00:00 2001
+Message-ID: <eaab4cfab7e24fa38ca8fc8088c55e5c50395775.1798459680.git.sam@gentoo.org>
+From: Sam James <sam@gentoo.org>
+Date: Mon, 28 Dec 2026 12:07:41 +0000
+Subject: [PATCH] Revert "ipa: Fix partial-training AutoFDO LTRANS ICEs"
+
+This reverts commit 4fb4f3b60c5e8eae4900db60376eb138ee398506.
+
+Just revert for now so that the other IPA series still applies, AutoFDO
+is niche so this isn't a big deal.
+---
+ gcc/ipa-cp.cc               | 12 ++---------
+ gcc/ipa-inline-transform.cc | 41 -------------------------------------
+ gcc/tree-inline.cc          |  9 ++------
+ 3 files changed, 4 insertions(+), 58 deletions(-)
+
+diff --git a/gcc/ipa-cp.cc b/gcc/ipa-cp.cc
+index b90b3d13d3e6..418c2cc25d7f 100644
+--- a/gcc/ipa-cp.cc
++++ b/gcc/ipa-cp.cc
+@@ -5191,19 +5191,12 @@ update_counts_for_self_gen_clones (cgraph_node *orig_node,
+     {
+       if (cs->callee->ultimate_alias_target () == orig_node)
+ 	{
+-	  /* Count only edges whose caller and edge counts are IPA so DEN
+-	     matches the exact set of edges divided below; skip division
+-	     when DEN <= 1 since there is nothing to split.  */
+ 	  unsigned den = 0;
+ 	  for (cgraph_edge *e = cs; e; e = get_next_cgraph_edge_clone (e))
+ 	    if (e->callee->ultimate_alias_target () == orig_node
+ 		&& processed_edges.contains (e))
+-	      {
+-		gcc_checking_assert (e->count.compatible_p (e->caller->count));
+-		if (e->caller->count.ipa_p () && e->count.ipa_p ())
+-		  den++;
+-	      }
+-	  if (den > 1)
++	      den++;
++	  if (den > 0)
+ 	    for (cgraph_edge *e = cs; e; e = get_next_cgraph_edge_clone (e))
+ 	      if (e->callee->ultimate_alias_target () == orig_node
+ 		  && processed_edges.contains (e)
+@@ -5213,7 +5206,6 @@ update_counts_for_self_gen_clones (cgraph_node *orig_node,
+ 		     modified by IPA code, but so far it does not seem
+ 		     to be worth the effort.  With local counts the profile
+ 		     will not propagate at IPA level.  */
+-		  && e->caller->count.ipa_p ()
+ 		  && e->count.ipa_p ())
+ 		e->count /= den;
+ 	}
+diff --git a/gcc/ipa-inline-transform.cc b/gcc/ipa-inline-transform.cc
+index ab24816c2e68..1a83e83d52b6 100644
+--- a/gcc/ipa-inline-transform.cc
++++ b/gcc/ipa-inline-transform.cc
+@@ -49,7 +49,6 @@ along with GCC; see the file COPYING3.  If not see
+ #include "tree-inline.h"
+ #include "cfg.h"
+ #include "basic-block.h"
+-#include "gimple.h"
+ #include "ipa-utils.h"
+ #include "ipa-modref-tree.h"
+ #include "ipa-modref.h"
+@@ -822,7 +821,6 @@ inline_transform (struct cgraph_node *node)
+   profile_count num = node->count;
+   profile_count den = ENTRY_BLOCK_PTR_FOR_FN (cfun)->count;
+   bool scale = num.initialized_p () && !(num == den);
+-  bool downgraded_to_local = scale && den.ipa_p () && !num.ipa_p ();
+   if (scale)
+     {
+       profile_count::adjust_for_ipa_scaling (&num, &den);
+@@ -864,45 +862,6 @@ inline_transform (struct cgraph_node *node)
+       else
+ 	cgraph_edge::redirect_call_stmt_to_callee (e);
+     }
+-  if (downgraded_to_local)
+-    {
+-      /* When an IPA profile is downgraded to a local one (for example under
+-	 -fprofile-partial-training), earlier IPA edge-count adjustments may
+-	 have drifted from their call-statement BB counts.  Speculative calls
+-	 on NODE have already been expanded or resolved by
+-	 redirect_call_stmt_to_callee above (preserving relative target
+-	 probabilities and updating expanded edge counts from their BBs).
+-	 Resync local direct (including callback and callback-carrying) and
+-	 indirect edges to their BB counts, recursively scaling inlined callee
+-	 subtrees, so counts stay consistent for thunks, inlining, and
+-	 cgraph_node::verify_node.  */
+-      for (e = node->callees; e; e = e->next_callee)
+-	{
+-	  gcc_checking_assert (e->call_stmt);
+-	  gcc_checking_assert (!e->speculative);
+-	  gcc_checking_assert (e->count.compatible_p (node->count));
+-	  if (!e->count.ipa_p ())
+-	    {
+-	      basic_block bb = gimple_bb (e->call_stmt);
+-	      if (!e->inline_failed)
+-		{
+-		  profile_count cnum = bb->count;
+-		  profile_count cden = e->callee->count;
+-		  profile_count::adjust_for_ipa_scaling (&cnum, &cden);
+-		  e->callee->apply_scale (cnum, cden);
+-		}
+-	      e->count = bb->count;
+-	    }
+-	}
+-      for (e = node->indirect_calls; e; e = e->next_callee)
+-	{
+-	  gcc_checking_assert (e->call_stmt);
+-	  gcc_checking_assert (!e->speculative);
+-	  gcc_checking_assert (e->count.compatible_p (node->count));
+-	  if (!e->count.ipa_p ())
+-	    e->count = gimple_bb (e->call_stmt)->count;
+-	}
+-    }
+   node->remove_all_references ();
+ 
+   timevar_push (TV_INTEGRATION);
+diff --git a/gcc/tree-inline.cc b/gcc/tree-inline.cc
+index f2090d18da71..e70d6d8f9f19 100644
+--- a/gcc/tree-inline.cc
++++ b/gcc/tree-inline.cc
+@@ -2340,16 +2340,11 @@ copy_bb (copy_body_data *id, basic_block bb,
+ 			  edge
+ 			    = edge->clone (id->dst_node, call_stmt,
+ 					   gimple_uid (stmt), num, den, true);
+-			  edge->count = copy_basic_block->count;
+ 			  cgraph_edge *e;
+ 			  for (e = old_edge->first_callback_edge (); e;
+ 			       e = e->next_callback_edge ())
+-			    {
+-			      edge = e->clone (id->dst_node, call_stmt,
+-					       gimple_uid (stmt), num, den,
+-					       true);
+-			      edge->count = copy_basic_block->count;
+-			    }
++			    edge = e->clone (id->dst_node, call_stmt,
++					     gimple_uid (stmt), num, den, true);
+ 			}
+ 		      else
+ 			{
+
+base-commit: 77aa2e3d1aa981666a879fa0dab9d734a6002166
+-- 
+2.98.0
+
