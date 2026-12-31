@@ -1,0 +1,26 @@
+https://bugs.gentoo.org/989507
+
+Similar to these:
+* https://bugs.gentoo.org/372377
+* https://bugs.gentoo.org/295480
+* https://bugs.gentoo.org/843119
+--- a/gcc/rust/Make-lang.in
++++ b/gcc/rust/Make-lang.in
+@@ -560,5 +560,5 @@ rust/%.o: rust/metadata/%.cc
+ rust/libffi_polonius.a: \
+ 	rust/checks/errors/borrowck/ffi-polonius/Cargo.toml \
+ 	$(wildcard $(srcdir)/rust/checks/errors/borrowck/ffi-polonius/src/*)
+-	cd $(srcdir)/rust/checks/errors/borrowck/ffi-polonius/ && cargo build --offline --release --target-dir $(objdir)/rust/ffi-polonius
++	cd $(srcdir)/rust/checks/errors/borrowck/ffi-polonius/ && env --unset=LD_LIBRARY_PATH cargo build --offline --release --target-dir $(objdir)/rust/ffi-polonius
+ 	cp rust/ffi-polonius/release/libffi_polonius.a rust/libffi_polonius.a
+--- a/libgrust/libformat_parser/Makefile.in	2026-12-30 14:14:33.636022235 +0000
++++ b/libgrust/libformat_parser/Makefile.in	2026-12-30 14:55:08.075216526 +0000
+@@ -430,7 +430,7 @@
+ # TODO: Improve `cargo` invocation with host specific flags, possibly creating a $(CARGO) variable?
+ $(LIBFORMAT_PARSER): $(srcdir)/Cargo.toml $(srcdir)/src/*.rs
+ 	cd $(srcdir) && \
+-	cargo build --offline --target-dir $(RUST_BUILD_DIR)
++	env --unset LD_LIBRARY_PATH cargo build --offline --target-dir $(RUST_BUILD_DIR)
+ 
+ # Tell versions [3.59,3.63) of GNU make to not export all variables.
+ # Otherwise a system limit (for SysV at least) may be exceeded.
