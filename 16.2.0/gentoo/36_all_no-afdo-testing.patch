@@ -1,5 +1,5 @@
-`perf` doesn't seem to work well in sandbox and this isn't so useful
-anyway for packaging testing purposes. These tests seemed to hang.
+diff --git a/gcc/testsuite/lib/target-supports.exp b/gcc/testsuite/lib/target-supports.exp
+index 72ad67bc996b..610a363e826e 100644
 --- a/gcc/testsuite/lib/target-supports.exp
 +++ b/gcc/testsuite/lib/target-supports.exp
 @@ -807,7 +807,7 @@ proc check_profiling_available { test_what } {
