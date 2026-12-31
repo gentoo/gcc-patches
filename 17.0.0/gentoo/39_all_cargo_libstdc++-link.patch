@@ -1,0 +1,15 @@
+https://bugs.gentoo.org/989507
+
+Similar to these:
+* https://bugs.gentoo.org/372377
+* https://bugs.gentoo.org/295480
+* https://bugs.gentoo.org/843119
+--- a/gcc/rust/Make-lang.in
++++ b/gcc/rust/Make-lang.in
+@@ -560,5 +560,5 @@ rust/%.o: rust/metadata/%.cc
+ rust/libffi_polonius.a: \
+ 	rust/checks/errors/borrowck/ffi-polonius/Cargo.toml \
+ 	$(wildcard $(srcdir)/rust/checks/errors/borrowck/ffi-polonius/src/*)
+-	cd $(srcdir)/rust/checks/errors/borrowck/ffi-polonius/ && cargo build --offline --release --target-dir $(objdir)/rust/ffi-polonius
++	cd $(srcdir)/rust/checks/errors/borrowck/ffi-polonius/ && env --unset=LD_LIBRARY_PATH cargo build --offline --release --target-dir $(objdir)/rust/ffi-polonius
+ 	cp rust/ffi-polonius/release/libffi_polonius.a rust/libffi_polonius.a
