@@ -1,7 +1,7 @@
 27	????
 
 	+ 39_all_cargo_libstdc++-link.patch
-	+ 92_all_PR128227_Revert-ipa-Fix-partial-training-AutoFDO-LTRANS-ICEs.patch
+	U 93_all_PR128227_IPA-callback-edges.patch
 
 26	20 December 2026
 

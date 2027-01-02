@@ -1,5 +1,109 @@
+From 7b73a72b5acde240ce27d71fc18425baaa07ed37 Mon Sep 17 00:00:00 2001
+Message-ID: <7b73a72b5acde240ce27d71fc18425baaa07ed37.1798851944.git.sam@gentoo.org>
+From: Josef Melcr <josef.melcr@suse.com>
+Date: Mon, 30 Nov 2026 17:05:44 +0100
+Subject: [PATCH] ipa: Fix reference and __builtin_unreachable handling for
+ callbacks
+
+This patch fixes how we handle calls to __builtin_unreachable and
+references in general when dealing with callback edges.  While the two
+seem unrelated, the __builtin_unreachable issue actually exposed the
+problems with reference bookeeping.
+
+The patch makes the ref redirection in redirect_callee optional, as the
+ref might not exist during cloning, and replaces it with a check in
+verify_node instead.  However, that check actually exposes that ref
+doesn't exist when it should, because we don't fix them up when updating
+call statements and because we don't clone them when inlining.  The
+patch fixes both issues.
+
+It also changes how an edge without a carrying edge is recognized.  As
+it stands, the code only checks for cgraph_node::assume_function.
+However, this approach breaks down when we redirect the edge to
+__builtin_unreachable, as it's node never has it set.  This patch fixes
+it by introducing a new field to callback_info carrying this
+information.
+
+The issue with references pointing to an out-of-date node because the
+statements are out of date, which previously plagued regular callback
+edges, of course affects internal callback edges as well.  This patch
+fixes that as well.
+
+The checks in verify_node checking for __builtin_unreachable didn't take
+BUILT_IN_UNREACHABLE_TRAP into account, so fix that as well.
+
+Finally, the patch fixes how we perform call statement redirection to
+__builtin_unreachable when redirecting a .ASSUME call.  For regular
+callbacks, the address of the callback gets replaced with
+__builtin_unreachable and the dispatching statement gets redirected in a
+normal way.  For internal calls, this doesn't work, because they don't
+have a fndecl.  In this case, we need to build a new call statement and
+replace the old one.
+
+	PR ipa/128227
+	PR ipa/128522
+
+gcc/ChangeLog:
+
+	* callback-info.h: Add has_carrying_edge field to callback_info.
+	* callback-info.cc (callback_info::stream_out): Stream out
+	has_carrying_edge.
+	(callback_info::stream_in): Stream in has_carrying_edge.
+	(callback_info::duplicate): Copy has_carrying_edge.
+	(callback_info::init): Set has_carrying_edge to true.
+	(callback_info::create_internal_summary): Set has_carrying_edge
+	to false.
+	* cgraph.cc (cgraph_edge::set_call_stmt): Set the call statement
+	for references when setting the statement of callbacks.
+	(cgraph_edge::callback_with_carrying_edge_p): Rewrite to use
+	has_carrying_edge.
+	(cgraph_edge::redirect_callee): Permit old_ref not existing.
+	(cgraph_edge::redirect_call_stmt_to_callee): Add
+	__builtin_unreachable branch for callback redirection.
+	(cgraph_node::verify_node): Adjust checks for
+	__builtin_unreachable, add check for callback_info and for
+	missing refs.
+	* cgraphbuild.cc (check_for_callback_ref): New function, returns
+	the correct node for the reference in mark_address.
+	(mark_address): Use check_for_callback_ref.
+	* tree-inline.cc (copy_bb): Clone references when cloning
+	callback edges.
+
+gcc/testsuite/ChangeLog:
+
+	* g++.dg/ipa/pr128227.C: New test.
+	* g++.dg/ipa/pr128227-1.C: New test.
+	* g++.dg/ipa/pr128522.C: New test.
+	* g++.dg/ipa/pr128522-1.C: New test.
+	* g++.dg/ipa/pr128522-2.C: New test.
+
+libgomp/ChangeLog:
+
+	* testsuite/libgomp.c/pr128522.c: New test.
+
+Signed-off-by: Josef Melcr <josef.melcr@suse.com>
+---
+ gcc/callback-info.cc                   |   5 ++
+ gcc/callback-info.h                    |   3 +
+ gcc/cgraph.cc                          | 109 ++++++++++++++++++++-----
+ gcc/cgraphbuild.cc                     |  56 +++++++++----
+ gcc/testsuite/g++.dg/ipa/pr128227-1.C  |   4 +
+ gcc/testsuite/g++.dg/ipa/pr128227.C    |  54 ++++++++++++
+ gcc/testsuite/g++.dg/ipa/pr128522-1.C  |   4 +
+ gcc/testsuite/g++.dg/ipa/pr128522-2.C  |  65 +++++++++++++++
+ gcc/testsuite/g++.dg/ipa/pr128522.C    |  77 +++++++++++++++++
+ gcc/tree-inline.cc                     |  35 +++++++-
+ libgomp/testsuite/libgomp.c/pr128522.c |  29 +++++++
+ 11 files changed, 402 insertions(+), 39 deletions(-)
+ create mode 100644 gcc/testsuite/g++.dg/ipa/pr128227-1.C
+ create mode 100644 gcc/testsuite/g++.dg/ipa/pr128227.C
+ create mode 100644 gcc/testsuite/g++.dg/ipa/pr128522-1.C
+ create mode 100644 gcc/testsuite/g++.dg/ipa/pr128522-2.C
+ create mode 100644 gcc/testsuite/g++.dg/ipa/pr128522.C
+ create mode 100644 libgomp/testsuite/libgomp.c/pr128522.c
+
 diff --git a/gcc/callback-info.cc b/gcc/callback-info.cc
-index f72339bf83e..432c7c1c1cc 100644
+index ee4c5ba406e7..4b9363dea1b7 100644
 --- a/gcc/callback-info.cc
 +++ b/gcc/callback-info.cc
 @@ -87,6 +87,7 @@ callback_info::stream_out (lto_simple_output_block *ob) const
@@ -41,9 +145,9 @@ index f72339bf83e..432c7c1c1cc 100644
 +  dst_s->has_carrying_edge = src_s->has_carrying_edge;
  }
  
- /* Return the argument at IDX if CI is null, otherwise use the mapping in CI and
+ /* Return the number of arguments of STMT if CI is null,
 diff --git a/gcc/callback-info.h b/gcc/callback-info.h
-index 2a75647ab43..bdf869c979c 100644
+index 00238c4c67ed..a0dbdbb9f329 100644
 --- a/gcc/callback-info.h
 +++ b/gcc/callback-info.h
 @@ -49,6 +49,9 @@ public:
@@ -57,10 +161,10 @@ index 2a75647ab43..bdf869c979c 100644
    void stream_in (lto_input_block *ib);
  
 diff --git a/gcc/cgraph.cc b/gcc/cgraph.cc
-index 748fe579a22..b80f4bd8b8f 100644
+index 1478bddb4471..ce8bfe1cd3a2 100644
 --- a/gcc/cgraph.cc
 +++ b/gcc/cgraph.cc
-@@ -1032,6 +1032,19 @@ cgraph_edge::set_call_stmt (cgraph_edge *e, gcall *new_stmt,
+@@ -1037,6 +1037,19 @@ cgraph_edge::set_call_stmt (cgraph_edge *e, gcall *new_stmt,
        return carrying;
      }
  
@@ -80,7 +184,7 @@ index 748fe579a22..b80f4bd8b8f 100644
    /* Only direct speculative edges go to call_site_hash.  */
    if (e->caller->call_site_hash
        && (!e->speculative || !e->indirect_unknown_callee)
-@@ -1441,8 +1454,12 @@ cgraph_edge::get_callback_carrying_edge ()
+@@ -1446,8 +1459,12 @@ cgraph_edge::get_callback_carrying_edge ()
  bool
  cgraph_edge::callback_with_carrying_edge_p () const
  {
@@ -95,7 +199,7 @@ index 748fe579a22..b80f4bd8b8f 100644
  }
  
  /* Returns the first callback edge in the list of callees of the caller node.
-@@ -1746,15 +1763,20 @@ cgraph_edge::redirect_callee (cgraph_node *n)
+@@ -1756,15 +1773,20 @@ cgraph_edge::redirect_callee (cgraph_node *n)
        /* When redirecting a callback callee, redirect its ref as well.  */
        ipa_ref *old_ref = caller->find_reference (old_callee, call_stmt,
  						 lto_stmt_uid, IPA_REF_ADDR);
@@ -125,7 +229,7 @@ index 748fe579a22..b80f4bd8b8f 100644
        n->mark_address_taken ();
        callback_info *ci = callback_info_sum->get (this);
        ci->redirected = true;
-@@ -1905,14 +1927,31 @@ cgraph_edge::redirect_call_stmt_to_callee (cgraph_edge *e,
+@@ -1915,14 +1937,31 @@ cgraph_edge::redirect_call_stmt_to_callee (cgraph_edge *e,
      }
    /* Callback calls to .ASSUME bodies might need to have their statement
       rebuilt.  */
@@ -159,7 +263,7 @@ index 748fe579a22..b80f4bd8b8f 100644
  	callback_redirect_edge (e);
        else
  	{
-@@ -1921,6 +1960,8 @@ cgraph_edge::redirect_call_stmt_to_callee (cgraph_edge *e,
+@@ -1931,6 +1970,8 @@ cgraph_edge::redirect_call_stmt_to_callee (cgraph_edge *e,
  	  e->caller->set_call_stmt_including_clones (e->call_stmt, new_stmt,
  						     false);
  	}
@@ -168,7 +272,7 @@ index 748fe579a22..b80f4bd8b8f 100644
        return e->call_stmt;
      }
    gcc_checking_assert (!e->callback);
-@@ -4233,25 +4274,51 @@ cgraph_node::verify_node (void)
+@@ -4271,25 +4312,51 @@ cgraph_node::verify_node (void)
        if (e->callback)
  	{
  	  cgraph_edge *carrying = e->get_callback_carrying_edge ();
@@ -225,7 +329,7 @@ index 748fe579a22..b80f4bd8b8f 100644
  	{
  	  int ncallbacks = 0;
  	  int nfound_edges = 0;
-@@ -4279,10 +4346,12 @@ cgraph_node::verify_node (void)
+@@ -4317,10 +4384,12 @@ cgraph_node::verify_node (void)
  	    }
  	}
        if (e->has_callback
@@ -241,7 +345,7 @@ index 748fe579a22..b80f4bd8b8f 100644
  	      error ("callback-carrying edge is pointing towards "
  		     "__builtin_unreachable, but its callback edge %s -> %s "
 diff --git a/gcc/cgraphbuild.cc b/gcc/cgraphbuild.cc
-index 3faf8395db5..1e54fb5c0f9 100644
+index 4d1fe1c785e8..a032a64e2771 100644
 --- a/gcc/cgraphbuild.cc
 +++ b/gcc/cgraphbuild.cc
 @@ -205,6 +205,43 @@ compute_call_stmt_bb_frequency (tree decl, basic_block bb)
@@ -317,7 +421,7 @@ index 3faf8395db5..1e54fb5c0f9 100644
      }
 diff --git a/gcc/testsuite/g++.dg/ipa/pr128227-1.C b/gcc/testsuite/g++.dg/ipa/pr128227-1.C
 new file mode 100644
-index 00000000000..f3150c006d6
+index 000000000000..f3150c006d6b
 --- /dev/null
 +++ b/gcc/testsuite/g++.dg/ipa/pr128227-1.C
 @@ -0,0 +1,4 @@
@@ -327,7 +431,7 @@ index 00000000000..f3150c006d6
 +#include "pr128227.C"
 diff --git a/gcc/testsuite/g++.dg/ipa/pr128227.C b/gcc/testsuite/g++.dg/ipa/pr128227.C
 new file mode 100644
-index 00000000000..8cdd3302e99
+index 000000000000..8cdd3302e991
 --- /dev/null
 +++ b/gcc/testsuite/g++.dg/ipa/pr128227.C
 @@ -0,0 +1,54 @@
@@ -387,7 +491,7 @@ index 00000000000..8cdd3302e99
 +}
 diff --git a/gcc/testsuite/g++.dg/ipa/pr128522-1.C b/gcc/testsuite/g++.dg/ipa/pr128522-1.C
 new file mode 100644
-index 00000000000..514dbebfec2
+index 000000000000..514dbebfec25
 --- /dev/null
 +++ b/gcc/testsuite/g++.dg/ipa/pr128522-1.C
 @@ -0,0 +1,4 @@
@@ -397,7 +501,7 @@ index 00000000000..514dbebfec2
 +#include "pr128227.C"
 diff --git a/gcc/testsuite/g++.dg/ipa/pr128522-2.C b/gcc/testsuite/g++.dg/ipa/pr128522-2.C
 new file mode 100644
-index 00000000000..70d718901d9
+index 000000000000..70d718901d91
 --- /dev/null
 +++ b/gcc/testsuite/g++.dg/ipa/pr128522-2.C
 @@ -0,0 +1,65 @@
@@ -468,7 +572,7 @@ index 00000000000..70d718901d9
 +template void body<double> ();
 diff --git a/gcc/testsuite/g++.dg/ipa/pr128522.C b/gcc/testsuite/g++.dg/ipa/pr128522.C
 new file mode 100644
-index 00000000000..3ba65204379
+index 000000000000..3ba65204379e
 --- /dev/null
 +++ b/gcc/testsuite/g++.dg/ipa/pr128522.C
 @@ -0,0 +1,77 @@
@@ -550,21 +654,20 @@ index 00000000000..3ba65204379
 +  d->emplace (d);
 +}
 diff --git a/gcc/tree-inline.cc b/gcc/tree-inline.cc
-index 6a3ba7b8483..7268de6c8ae 100644
+index df1ad039d44c..92530b0c2a0e 100644
 --- a/gcc/tree-inline.cc
 +++ b/gcc/tree-inline.cc
-@@ -2361,11 +2361,44 @@ copy_bb (copy_body_data *id, basic_block bb,
- 			  edge
- 			    = edge->clone (id->dst_node, call_stmt,
+@@ -2346,15 +2346,44 @@ copy_bb (copy_body_data *id, basic_block bb,
  					   gimple_uid (stmt), num, den, true);
-+			  edge->count = copy_basic_block->count;
+ 			  edge->count = copy_basic_block->count;
  			  cgraph_edge *e;
 +			  ipa_ref *ref;
  			  for (e = old_edge->first_callback_edge (); e;
  			       e = e->next_callback_edge ())
--			    edge = e->clone (id->dst_node, call_stmt,
--					     gimple_uid (stmt), num, den, true);
-+			    {
+ 			    {
+-			      edge = e->clone (id->dst_node, call_stmt,
+-					       gimple_uid (stmt), num, den,
+-					       true);
 +			      ref = e->caller->find_reference (e->callee,
 +							       e->call_stmt,
 +							       e->lto_stmt_uid,
@@ -577,9 +680,10 @@ index 6a3ba7b8483..7268de6c8ae 100644
 +			      edge
 +				= e->clone (id->dst_node, call_stmt,
 +					    gimple_uid (stmt), num, den, true);
-+			      edge->count = copy_basic_block->count;
-+			    }
-+			}
+ 			      edge->count = copy_basic_block->count;
+ 			    }
+ 			}
++
 +		      else if (edge->callback
 +			       && !edge->callback_with_carrying_edge_p ())
 +			{
@@ -597,12 +701,13 @@ index 6a3ba7b8483..7268de6c8ae 100644
 +			    = edge->clone (id->dst_node, call_stmt,
 +					   gimple_uid (stmt), num, den, true);
 +			  edge->count = copy_basic_block->count;
- 			}
++			}
  		      else
  			{
+ 			  edge = edge->clone (id->dst_node, call_stmt,
 diff --git a/libgomp/testsuite/libgomp.c/pr128522.c b/libgomp/testsuite/libgomp.c/pr128522.c
 new file mode 100644
-index 00000000000..a8a2ab8d927
+index 000000000000..a8a2ab8d9270
 --- /dev/null
 +++ b/libgomp/testsuite/libgomp.c/pr128522.c
 @@ -0,0 +1,29 @@
@@ -635,3 +740,8 @@ index 00000000000..a8a2ab8d927
 +      __builtin_abort ();
 +  return 0;
 +}
+
+base-commit: 704b68138eebdf66366a70e636a18e37fe9bc683
+-- 
+2.98.0
+
